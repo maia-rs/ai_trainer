@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import AIMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.prebuilt import create_react_agent
@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 _GIF_URL_PATTERN = re.compile(r"https?://[^\s\)\]]+\.gif", re.IGNORECASE)
 
 _BRT = ZoneInfo("America/Sao_Paulo")
+
+# Controle de custo de tokens: o histórico completo nunca é reenviado ao modelo.
+_MENSAGENS_NO_MODELO = 24        # janela enviada ao LLM a cada chamada
+_MENSAGENS_NO_CHECKPOINT = 40    # janela mantida no histórico persistido
 
 _DIAS_SEMANA_PT = [
     "segunda-feira",
@@ -181,6 +185,67 @@ Responda sempre em português do Brasil. Seja objetivo e prático.
 """
 
 
+def _podar_para_modelo(mensagens: list) -> list:
+    """Devolve apenas a janela recente de mensagens para envio ao modelo.
+
+    Resultados antigos de tools e trocas antigas não ajudam na resposta e
+    multiplicam o custo de prompt tokens. Também descarta ToolMessages órfãs
+    ou fora de ordem (sem AIMessage correspondente antes dela), exigência da
+    API do Gemini.
+    """
+    janela = list(mensagens)[-_MENSAGENS_NO_MODELO:] if mensagens else []
+
+    posicao_chamada: dict[str, int] = {}
+    for indice, mensagem in enumerate(janela):
+        if isinstance(mensagem, AIMessage):
+            for chamada in getattr(mensagem, "tool_calls", None) or []:
+                chamada_id = chamada.get("id")
+                if chamada_id:
+                    posicao_chamada[chamada_id] = indice
+
+    resultado: list = []
+    for indice, mensagem in enumerate(janela):
+        if isinstance(mensagem, ToolMessage):
+            origem = posicao_chamada.get(getattr(mensagem, "tool_call_id", None))
+            if origem is None or origem >= indice:
+                continue
+        resultado.append(mensagem)
+
+    # AIMessage com tool_calls no fim da janela sem as respectivas respostas
+    # faria o Gemini rejeitar o histórico — completa com marcadores vazios.
+    ultima = resultado[-1] if resultado else None
+    if isinstance(ultima, AIMessage):
+        atendidas = {
+            getattr(m, "tool_call_id", None)
+            for m in resultado
+            if isinstance(m, ToolMessage)
+        }
+        for chamada in getattr(ultima, "tool_calls", None) or []:
+            if chamada.get("id") not in atendidas:
+                resultado.append(
+                    ToolMessage(
+                        content="(resultado anterior removido)",
+                        tool_call_id=chamada["id"],
+                    )
+                )
+
+    return resultado
+
+
+def _prompt_agente(state) -> list:
+    """Prompt dinâmico: system prompt fixo + histórico podado.
+
+    Um prompt estável no prefixo (system + tools) e histórico curto mantêm o
+    cache implícito do Gemini valendo entre chamadas.
+    """
+    if isinstance(state, dict):
+        mensagens = state.get("messages", [])
+    else:
+        mensagens = getattr(state, "messages", [])
+
+    return [SystemMessage(content=_SYSTEM_PROMPT)] + _podar_para_modelo(mensagens or [])
+
+
 def _configurar_langsmith() -> None:
     if LANGSMITH_API_KEY:
         os.environ["LANGSMITH_API_KEY"] = LANGSMITH_API_KEY
@@ -208,8 +273,7 @@ def _criar_agente():
         model=llm,
         tools=get_agent_tools(),
         checkpointer=_criar_checkpointer(),
-        prompt=SystemMessage(content=_SYSTEM_PROMPT),
-        
+        prompt=_prompt_agente,
     )
 
 
@@ -247,17 +311,56 @@ def _extrair_texto_da_resposta(resultado: dict) -> str:
 
 
 def _limpar_checkpoint_thread(thread_id: str) -> None:
-    """Remove o histórico corrompido de um thread do SQLite de checkpoints."""
+    """Remove todo o histórico de um thread do SQLite de checkpoints.
+
+    Apaga checkpoints, writes e blobs — os payloads serializados ficam na
+    tabela checkpoint_blobs, sem a qual a limpeza não libera espaço.
+    """
     import sqlite3 as _sqlite3
+    conn = None
     try:
         conn = _sqlite3.connect(AGENT_CHECKPOINT_DB, check_same_thread=False)
         conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,))
         conn.execute("DELETE FROM checkpoint_writes WHERE thread_id = ?", (thread_id,))
+        conn.execute("DELETE FROM checkpoint_blobs WHERE thread_id = ?", (thread_id,))
         conn.commit()
-        conn.close()
-        logger.info("Checkpoint do thread %s removido com sucesso.", thread_id)
+        logger.info(
+            "Checkpoint do thread %s removido (checkpoints, writes e blobs).",
+            thread_id,
+        )
     except Exception as exc:
         logger.warning("Erro ao limpar checkpoint do thread %s: %s", thread_id, exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _compactar_thread(agente, thread_id: str) -> None:
+    """Mantém no checkpoint apenas a janela recente de mensagens.
+
+    Sem isso o SQLite de checkpoints cresce sem limite e o estado inteiro é
+    desserializado em cada turno mesmo com o prompt podado.
+    """
+    try:
+        config = {"configurable": {"thread_id": thread_id}}
+        estado = agente.get_state(config)
+        mensagens = list((estado.values or {}).get("messages", []) or [])
+        excedentes = mensagens[: max(0, len(mensagens) - _MENSAGENS_NO_CHECKPOINT)]
+
+        remocoes = [
+            RemoveMessage(id=mensagem.id)
+            for mensagem in excedentes
+            if getattr(mensagem, "id", None)
+        ]
+        if remocoes:
+            agente.update_state(config, {"messages": remocoes})
+            logger.info(
+                "Thread %s compactado: %d mensagens antigas removidas do checkpoint.",
+                thread_id,
+                len(remocoes),
+            )
+    except Exception as exc:
+        logger.warning("Erro ao compactar thread %s: %s", thread_id, exc)
 
 
 class AgenteService:
@@ -297,6 +400,8 @@ class AgenteService:
                 raise
 
         resposta = _extrair_texto_da_resposta(resultado)
+
+        _compactar_thread(agente, thread_id)
 
         return {
             "thread_id": thread_id,

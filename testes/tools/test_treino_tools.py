@@ -133,7 +133,10 @@ def test_listar_treinos_usuario_retorna_nome_exercicio(monkeypatch):
 
     assert resultado["count"] == 1
     assert resultado["treinos"][0]["id"] == "t1"
-    assert resultado["treinos"][0]["exercicios"][0]["nome_exercicio"] == "Supino"
+    assert resultado["treinos"][0]["nome"] == "Treino A"
+    assert resultado["treinos"][0]["total_exercicios"] == 1
+    # Saída enxuta: exercícios ficam a cargo de obter_exercicios_treino
+    assert "exercicios" not in resultado["treinos"][0]
 
 
 def test_listar_treinos_usuario_sem_treinos_ativos(monkeypatch):

@@ -43,7 +43,7 @@ def _normalizar_gif_url(gif_url: str) -> str:
 
 
 @tool
-def buscar_informacoes_exercicio(consultas: list[str], limite: int = 5) -> dict:
+def buscar_informacoes_exercicio(consultas: list[str], limite: int = 3) -> dict:
     """Busca exercicios no catalogo interno por nome, categoria, rotulo,
     grupo muscular ou equipamento.
 
@@ -85,20 +85,22 @@ def buscar_informacoes_exercicio(consultas: list[str], limite: int = 5) -> dict:
                     limite=max(limite, 1),
                 )
                 for item in resultados:
-                    if item.id not in vistos:
-                        vistos.add(item.id)
-                        itens.append(
-                            {
-                                "id": item.id,
-                                "id_externo": item.id_externo,
-                                "nome": item.nome,
-                                "categoria": item.categoria,
-                                "grupo_muscular": item.grupo_muscular,
-                                "equipamento": item.equipamento,
-                                "instrucao": item.instrucao,
-                                "gif_url": _normalizar_gif_url(item.gif_url),
-                            }
-                        )
+                    if item.id in vistos:
+                        continue
+                    vistos.add(item.id)
+                    instrucao = (item.instrucao or "").strip()
+                    if len(instrucao) > 800:
+                        instrucao = instrucao[:800] + "…"
+                    itens.append(
+                        {
+                            "id": item.id,
+                            "nome": item.nome,
+                            "grupo_muscular": item.grupo_muscular,
+                            "equipamento": item.equipamento,
+                            "instrucao": instrucao,
+                            "gif_url": _normalizar_gif_url(item.gif_url),
+                        }
+                    )
             except ValueError:
                 continue
 

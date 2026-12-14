@@ -47,12 +47,10 @@ def obter_treino_do_dia(usuario_id: str, data_iso: str | None = None) -> dict:
                 itens_treino.append(
                     {
                         "treino_exercicio_id": relacao.id,
-                        "exercicio_id": relacao.exercicio_id,
                         "nome_exercicio": exercicio.nome if exercicio else None,
                         "series": relacao.series,
                         "repeticoes": relacao.repeticoes,
                         "descanso": relacao.descanso,
-                        "observacoes": relacao.observacoes,
                     }
                 )
 
@@ -60,11 +58,8 @@ def obter_treino_do_dia(usuario_id: str, data_iso: str | None = None) -> dict:
                 "fonte": resultado["fonte"],
                 "treino": treino if isinstance(treino, dict) else {
                     "id": treino.id,
-                    "usuario_id": treino.usuario_id,
                     "nome": treino.nome,
-                    "descricao": treino.descricao,
                     "dia_da_semana": treino.dia_da_semana,
-                    "status": treino.status,
                 },
                 "exercicios": itens_treino,
             }

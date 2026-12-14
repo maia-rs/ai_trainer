@@ -104,12 +104,10 @@ def resumo_treino(usuario_id: str, data_iso: str | None = None) -> dict:
             item = {
                 "treino_exercicio_id": rel.id,
                 "nome": nome,
-                "series": rel.series,
-                "repeticoes": rel.repeticoes,
             }
 
             if rel.id in exec_dia:
-                feitos.append(item)
+                feitos.append(item["nome"])
             else:
                 pendentes.append(item)
 

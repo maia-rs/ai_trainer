@@ -23,7 +23,6 @@ def obter_exercicios_treino(treino_id: str) -> dict:
                 "items": [
                     {
                         "treino_exercicio_id": relacao.id,
-                        "exercicio_id": relacao.exercicio_id,
                         "nome_exercicio": (
                             exercicios_por_id[relacao.exercicio_id].nome
                             if relacao.exercicio_id in exercicios_por_id

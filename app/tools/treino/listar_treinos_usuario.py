@@ -7,13 +7,15 @@ from app.service.treino_exercicio import TreinoExercicioService
 
 @tool
 def listar_treinos_usuario(usuario_id: str) -> dict:
-    """Lista todos os treinos ativos de um usuário, com os exercícios de cada um.
+    """Lista os treinos ativos de um usuário (resumo: nome, dia e total de exercícios).
 
     Use quando o usuário perguntar:
     - "quais são meus treinos?"
     - "me mostra o treino de segunda"
     - "tenho treino hoje?"
     - "quero ver todos os meus treinos"
+
+    Para os exercícios de um treino específico, chame obter_exercicios_treino(treino_id).
     """
     session = SessionLocal()
     try:
@@ -28,34 +30,15 @@ def listar_treinos_usuario(usuario_id: str) -> dict:
 
         resultado = []
         for treino in ativos:
-            relacoes = te_service.listar_treinos_exercicios_por_treino(treino.id)
-            exercicios_por_id = {
-                ex.id: ex for ex in te_service.obter_exercicios_por_treino(treino.id)
-            }
-            exercicios = [
-                {
-                    "treino_exercicio_id": rel.id,
-                    "exercicio_id": rel.exercicio_id,
-                    "nome_exercicio": (
-                        exercicios_por_id[rel.exercicio_id].nome
-                        if rel.exercicio_id in exercicios_por_id
-                        else None
-                    ),
-                    "series": rel.series,
-                    "repeticoes": rel.repeticoes,
-                    "descanso": rel.descanso,
-                    "observacoes": rel.observacoes,
-                }
-                for rel in relacoes
-            ]
+            total_exercicios = len(
+                te_service.listar_treinos_exercicios_por_treino(treino.id)
+            )
             resultado.append(
                 {
                     "id": treino.id,
                     "nome": treino.nome,
-                    "descricao": treino.descricao,
                     "dia_da_semana": treino.dia_da_semana,
-                    "total_exercicios": len(exercicios),
-                    "exercicios": exercicios,
+                    "total_exercicios": total_exercicios,
                 }
             )
 
