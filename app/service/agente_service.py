@@ -310,6 +310,25 @@ def _extrair_texto_da_resposta(resultado: dict) -> str:
     return str(conteudo)
 
 
+def _historico_corrompido(exc: Exception) -> bool:
+    """Retorna True quando o erro indica histórico de conversa inválido.
+
+    O Gemini levanta ChatGoogleGenerativeAIError (não ValueError) quando recebe
+    uma sequência de mensagens com tool_calls sem a ToolMessage correspondente.
+    O LangGraph levanta ValueError com INVALID_CHAT_HISTORY no mesmo cenário.
+    Ambos devem acionar limpeza do checkpoint e retry limpo.
+    """
+    mensagem = str(exc)
+    sinais = (
+        "INVALID_CHAT_HISTORY",
+        "ToolMessage",
+        "function call turn",          # Gemini: tool call sem resposta
+        "INVALID_ARGUMENT",            # Gemini: argumento inválido na sequência
+        "function response turn",      # Gemini: variante da mesma mensagem
+    )
+    return any(sinal in mensagem for sinal in sinais)
+
+
 def _limpar_checkpoint_thread(thread_id: str) -> None:
     """Remove todo o histórico de um thread do SQLite de checkpoints.
 
@@ -384,9 +403,8 @@ class AgenteService:
                 {"messages": [("human", mensagem_com_contexto)]},
                 config={"configurable": {"thread_id": thread_id}},
             )
-        except ValueError as exc:
-            # Histórico corrompido (tool_call sem ToolMessage) — limpa e tenta de novo
-            if "INVALID_CHAT_HISTORY" in str(exc) or "ToolMessage" in str(exc):
+        except Exception as exc:
+            if _historico_corrompido(exc):
                 logger.warning(
                     "Histórico corrompido no thread %s — limpando e reiniciando. Erro: %s",
                     thread_id, exc,
