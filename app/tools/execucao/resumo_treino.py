@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from langchain_core.tools import tool
 
 from app.core.database import SessionLocal
+from app.service.ciclo_service import CicloService
 from app.service.execucao_service import ExecucaoService
 from app.service.exercicio_service import ExercicioService
 from app.service.treino_exercicio import TreinoExercicioService
@@ -30,8 +31,9 @@ def _dia_pt(dt: datetime) -> str:
 def resumo_treino(usuario_id: str, data_iso: str | None = None) -> dict:
     """Retorna o resumo do treino de um dia: exercícios concluídos e pendentes.
 
+    Prioriza o ciclo ativo — usa o treino da sessão em execução no ciclo.
+    Se não houver ciclo ativo, usa o treino do dia da semana.
     Se data_iso não for informada, usa o dia atual.
-    Aceita datas anteriores — útil para verificar sessões em aberto de dias passados.
 
     Use quando o usuário disser:
     - "o que já fiz hoje"
@@ -43,6 +45,7 @@ def resumo_treino(usuario_id: str, data_iso: str | None = None) -> dict:
     """
     session = SessionLocal()
     try:
+        ciclo_service = CicloService(session)
         treino_service = TreinoService(session)
         te_service = TreinoExercicioService(session)
         ex_service = ExercicioService(session)
@@ -57,27 +60,55 @@ def resumo_treino(usuario_id: str, data_iso: str | None = None) -> dict:
         else:
             data_ref = datetime.now(_BRT)
 
-        dia_ref = _dia_pt(data_ref)
+        # Tenta usar o ciclo ativo para saber qual treino é o do dia
+        treino_id = None
+        treino_nome = None
+        fonte = "dia_semana"
 
-        # Treino do dia de referência
-        treinos = treino_service.listar_treinos_por_usuario(usuario_id)
+        try:
+            resultado_ciclo = ciclo_service.obter_treino_do_dia(usuario_id)
+            if resultado_ciclo.get("fonte") == "ciclo":
+                treino_ciclo = resultado_ciclo.get("treino") or {}
+                treino_id = treino_ciclo.get("id")
+                treino_nome = treino_ciclo.get("nome")
+                fonte = "ciclo"
+        except Exception:
+            pass
 
-        import unicodedata
-        def norm(t): return "".join(
-            c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn"
-        ).strip().lower()
+        # Fallback: busca pelo dia da semana
+        if not treino_id:
+            import unicodedata
 
-        treino = next(
-            (t for t in treinos if t.status == "ativo" and t.dia_da_semana and norm(t.dia_da_semana) == norm(dia_ref)),
-            None,
-        )
+            def norm(t: str) -> str:
+                return "".join(
+                    c for c in unicodedata.normalize("NFD", t)
+                    if unicodedata.category(c) != "Mn"
+                ).strip().lower()
 
-        if not treino:
-            return {"message": f"Nenhum treino ativo para {dia_ref} ({data_ref.strftime('%d/%m/%Y')})."}
+            dia_ref = _dia_pt(data_ref)
+            treinos = treino_service.listar_treinos_por_usuario(usuario_id)
+            treino_obj = next(
+                (
+                    t for t in treinos
+                    if t.status == "ativo"
+                    and t.dia_da_semana
+                    and norm(t.dia_da_semana) == norm(dia_ref)
+                ),
+                None,
+            )
+            if not treino_obj:
+                return {
+                    "message": (
+                        f"Nenhum treino encontrado para hoje "
+                        f"({data_ref.strftime('%d/%m/%Y')})."
+                    )
+                }
+            treino_id = treino_obj.id
+            treino_nome = treino_obj.nome
 
-        relacoes = te_service.listar_treinos_exercicios_por_treino(treino.id)
+        relacoes = te_service.listar_treinos_exercicios_por_treino(treino_id)
 
-        # Execuções do dia de referência (janela 00:00–23:59 no fuso BRT)
+        # Execuções do dia de referência (janela 00:00–23:59 BRT)
         inicio_dia = data_ref.replace(hour=0, minute=0, second=0, microsecond=0)
         fim_dia = data_ref.replace(hour=23, minute=59, second=59, microsecond=999999)
 
@@ -86,13 +117,14 @@ def resumo_treino(usuario_id: str, data_iso: str | None = None) -> dict:
             e.treino_exercicio_id
             for e in todas_exec
             if inicio_dia <= (
-                e.data_execucao.replace(tzinfo=timezone.utc) if e.data_execucao.tzinfo is None
+                e.data_execucao.replace(tzinfo=timezone.utc)
+                if e.data_execucao.tzinfo is None
                 else e.data_execucao
             ).astimezone(_BRT) <= fim_dia
         }
 
-        feitos = []
-        pendentes = []
+        feitos: list[str] = []
+        pendentes: list[dict] = []
 
         for rel in relacoes:
             try:
@@ -101,22 +133,17 @@ def resumo_treino(usuario_id: str, data_iso: str | None = None) -> dict:
             except ValueError:
                 nome = rel.exercicio_id
 
-            item = {
-                "treino_exercicio_id": rel.id,
-                "nome": nome,
-            }
-
             if rel.id in exec_dia:
-                feitos.append(item["nome"])
+                feitos.append(nome)
             else:
-                pendentes.append(item)
+                pendentes.append({"treino_exercicio_id": rel.id, "nome": nome})
 
         total = len(relacoes)
         pct = round(len(feitos) / total * 100) if total else 0
 
         return {
-            "treino": treino.nome,
-            "dia": dia_ref,
+            "fonte": fonte,
+            "treino": treino_nome,
             "data": data_ref.strftime("%d/%m/%Y"),
             "total_exercicios": total,
             "concluidos": len(feitos),
