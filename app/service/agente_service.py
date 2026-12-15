@@ -256,8 +256,9 @@ def _configurar_langsmith() -> None:
 
 
 def _criar_checkpointer():
-    conn = sqlite3.connect(AGENT_CHECKPOINT_DB, check_same_thread=False)
-    return SqliteSaver(conn)
+    global _agente_conn
+    _agente_conn = sqlite3.connect(AGENT_CHECKPOINT_DB, check_same_thread=False)
+    return SqliteSaver(_agente_conn)
 
 
 def _criar_agente():
@@ -278,12 +279,30 @@ def _criar_agente():
 
 
 _agente = None
+_agente_conn: sqlite3.Connection | None = None
 
 
 def _get_agente():
     global _agente
     if _agente is None:
         _agente = _criar_agente()
+    return _agente
+
+
+def _recriar_agente():
+    """Fecha a conexão SQLite existente e recria o agente com checkpointer novo.
+
+    Necessário após limpeza de checkpoint corrompido: a conexão em cache pode
+    ainda ter referência ao estado antigo.
+    """
+    global _agente, _agente_conn
+    try:
+        if _agente_conn is not None:
+            _agente_conn.close()
+    except Exception as exc:
+        logger.warning("Erro ao fechar conexão SQLite ao recriar agente: %s", exc)
+    _agente_conn = None
+    _agente = _criar_agente()
     return _agente
 
 
@@ -332,21 +351,25 @@ def _historico_corrompido(exc: Exception) -> bool:
 def _limpar_checkpoint_thread(thread_id: str) -> None:
     """Remove todo o histórico de um thread do SQLite de checkpoints.
 
-    Apaga checkpoints, writes e blobs — os payloads serializados ficam na
-    tabela checkpoint_blobs, sem a qual a limpeza não libera espaço.
+    Compatível com qualquer versão do LangGraph — verifica quais tabelas
+    existem antes de deletar para não falhar em schemas diferentes.
     """
-    import sqlite3 as _sqlite3
     conn = None
     try:
-        conn = _sqlite3.connect(AGENT_CHECKPOINT_DB, check_same_thread=False)
-        conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (thread_id,))
-        conn.execute("DELETE FROM checkpoint_writes WHERE thread_id = ?", (thread_id,))
-        conn.execute("DELETE FROM checkpoint_blobs WHERE thread_id = ?", (thread_id,))
+        conn = sqlite3.connect(AGENT_CHECKPOINT_DB, check_same_thread=False)
+        tabelas_existentes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        for tabela in ("checkpoints", "checkpoint_writes", "checkpoint_blobs"):
+            if tabela in tabelas_existentes:
+                conn.execute(
+                    f"DELETE FROM {tabela} WHERE thread_id = ?", (thread_id,)
+                )
         conn.commit()
-        logger.info(
-            "Checkpoint do thread %s removido (checkpoints, writes e blobs).",
-            thread_id,
-        )
+        logger.info("Checkpoint do thread %s removido.", thread_id)
     except Exception as exc:
         logger.warning("Erro ao limpar checkpoint do thread %s: %s", thread_id, exc)
     finally:
@@ -410,6 +433,9 @@ class AgenteService:
                     thread_id, exc,
                 )
                 _limpar_checkpoint_thread(thread_id)
+                # Recria o agente para forçar nova conexão com o SQLite limpo.
+                # O singleton pode ter o checkpointer com conexão em cache.
+                agente = _recriar_agente()
                 resultado = agente.invoke(
                     {"messages": [("human", mensagem_com_contexto)]},
                     config={"configurable": {"thread_id": thread_id}},
