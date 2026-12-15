@@ -188,62 +188,31 @@ Responda sempre em português do Brasil. Seja objetivo e prático.
 def _podar_para_modelo(mensagens: list) -> list:
     """Devolve apenas a janela recente de mensagens para envio ao modelo.
 
-    Resultados antigos de tools e trocas antigas não ajudam na resposta e
-    multiplicam o custo de prompt tokens. Também descarta ToolMessages órfãs
-    ou fora de ordem (sem AIMessage correspondente antes dela), exigência da
-    API do Gemini.
+    Chamado pelo pre_model_hook, que recebe o state completo e válido do
+    LangGraph — nunca um state intermediário com tool_calls sem resposta.
+    Por isso basta fatiar a janela; não é necessário corrigir sequências.
     """
-    janela = list(mensagens)[-_MENSAGENS_NO_MODELO:] if mensagens else []
-
-    posicao_chamada: dict[str, int] = {}
-    for indice, mensagem in enumerate(janela):
-        if isinstance(mensagem, AIMessage):
-            for chamada in getattr(mensagem, "tool_calls", None) or []:
-                chamada_id = chamada.get("id")
-                if chamada_id:
-                    posicao_chamada[chamada_id] = indice
-
-    resultado: list = []
-    for indice, mensagem in enumerate(janela):
-        if isinstance(mensagem, ToolMessage):
-            origem = posicao_chamada.get(getattr(mensagem, "tool_call_id", None))
-            if origem is None or origem >= indice:
-                continue
-        resultado.append(mensagem)
-
-    # AIMessage com tool_calls no fim da janela sem as respectivas respostas
-    # faria o Gemini rejeitar o histórico — completa com marcadores vazios.
-    ultima = resultado[-1] if resultado else None
-    if isinstance(ultima, AIMessage):
-        atendidas = {
-            getattr(m, "tool_call_id", None)
-            for m in resultado
-            if isinstance(m, ToolMessage)
-        }
-        for chamada in getattr(ultima, "tool_calls", None) or []:
-            if chamada.get("id") not in atendidas:
-                resultado.append(
-                    ToolMessage(
-                        content="(resultado anterior removido)",
-                        tool_call_id=chamada["id"],
-                    )
-                )
-
-    return resultado
+    return list(mensagens)[-_MENSAGENS_NO_MODELO:] if mensagens else []
 
 
-def _prompt_agente(state) -> list:
-    """Prompt dinâmico: system prompt fixo + histórico podado.
+def _pre_model_hook(state) -> dict:
+    """Intercepta antes de cada chamada ao modelo e poda o histórico.
 
-    Um prompt estável no prefixo (system + tools) e histórico curto mantêm o
-    cache implícito do Gemini valendo entre chamadas.
+    Usar pre_model_hook em vez de prompt=callable garante que o LangGraph
+    continue gerenciando o state e o loop ReAct normalmente — só o slice
+    enviado ao Gemini é reduzido. O prompt callable era chamado em todas as
+    voltas do loop e podia produzir sequências inválidas ao tentar "corrigir"
+    um state intermediário válido.
     """
     if isinstance(state, dict):
         mensagens = state.get("messages", [])
     else:
         mensagens = getattr(state, "messages", [])
 
-    return [SystemMessage(content=_SYSTEM_PROMPT)] + _podar_para_modelo(mensagens or [])
+    llm_input = [SystemMessage(content=_SYSTEM_PROMPT)] + _podar_para_modelo(
+        list(mensagens or [])
+    )
+    return {"llm_input_messages": llm_input}
 
 
 def _configurar_langsmith() -> None:
@@ -274,7 +243,8 @@ def _criar_agente():
         model=llm,
         tools=get_agent_tools(),
         checkpointer=_criar_checkpointer(),
-        prompt=_prompt_agente,
+        prompt=SystemMessage(content=_SYSTEM_PROMPT),
+        pre_model_hook=_pre_model_hook,
     )
 
 
